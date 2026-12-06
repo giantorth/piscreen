@@ -11,7 +11,9 @@ DisplayDriver.exe  (net48 x64, launched by SimHub)
   ColorConvert.BgraToI420   BT.601 limited range, 2x2 chroma average (~0.4 ms @ 800x480)
   OpenH264Encoder           Constrained Baseline, SCREEN_CONTENT_REAL_TIME, RC bitrate mode,
                             no frame skipping, IDR on connect / request / every N s (~1 ms)
-  WebRtcLink (SIPSorcery)   H.264 RTP (FU-A), DTLS-SRTP, "control" SCTP data channel
+  RtpH264Sender             own RFC 6184 packetizer (single NAL / FU-A, 1200 B), keeps the last 2048
+                            packets for resending, sends keyframes twice, paces bursts (4 pkts/ms)
+  WebRtcLink (SIPSorcery)   RTP via SendRtpRaw, DTLS-SRTP, "control" + "feedback" SCTP data channels
   ▼  LAN, host ICE candidates only
 piscreen_receiver.py (Pi)
   webrtcbin → rtph264depay → h264parse → v4l2h264dec → queue → videoconvert → kmssink
@@ -22,6 +24,17 @@ Frames are irregular. SimHub writes only when the dashboard changes, plus a keep
 second. The driver encodes each new frame, capped at `max_fps`, and advances the RTP clock by the
 real time between frames. The Pi's sinks run with `sync=false`, so each frame shows as soon as it's
 decoded.
+
+**Lost packets are resent.** The Pi's jitter buffer (`latency`, default 200 ms: a resend needs a
+full Wi-Fi round trip, and on a weak link 80 ms wasn't enough) runs with
+`do-retransmission`. Each retransmission request it raises is caught by a probe on its sink pad and
+sent to the driver as `{"type":"nack","seqs":[…]}` on the unordered `feedback` channel, batched over
+5 ms. The driver resends those packets with their original sequence numbers from its history (at
+most 4 times each, at least 10 ms apart, nothing older than 1 s). RTCP generic NACKs are honoured
+too, but SIPSorcery parses only the first entry of one, so the data channel carries the full list.
+Keyframes, the frames everything else depends on, are sent twice; the jitter buffer drops the
+copies it doesn't need. The Pi logs `Video 30s: … reported lost … ~recovered … lost for good … too late` every 30 s and `/stats`
+returns the jitter buffer's counters under `loss`.
 
 Nothing drops packets in front of the depayloader. A single missing RTP packet breaks the whole
 frame, and a keyframe arrives as a burst of dozens of packets. An earlier leaky 3-buffer queue in
@@ -94,12 +107,17 @@ The driver is always the offerer. It adds `a=rtcp-fb:96 nack pli` and `ccm fir` 
 offer, which only advertises `transport-cc`. Plain `nack` is left out because SIPSorcery doesn't
 retransmit.
 
-## Control data channel (`"control"`, ordered, JSON text)
+## Data channels (JSON text)
+
+`control` is ordered and reliable: touch, state, brightness. `feedback` (0.1.3+) is unordered, so a
+lost loss report can't hold up newer ones: NACK lists and keyframe requests. The Pi falls back to
+`control` when the driver didn't open `feedback`.
 
 | Direction | Message |
 |---|---|
 | Pi → driver | `{"type":"touch","points":[{"x":0..1,"y":0..1},…]}`: all active contacts (max 4), normalized to the video frame; `[]` = released |
-| Pi → driver | `{"type":"keyframe"}` |
+| Pi → driver | `{"type":"keyframe"}` (on `feedback` when open) |
+| Pi → driver | `{"type":"nack","seqs":[…]}` RTP sequence numbers to resend (on `feedback` when open) |
 | driver → Pi | `{"type":"state","simhub":bool,"width":w,"height":h}` |
 | driver → Pi | `{"type":"brightness","value":0..100}`: SimHub's screen brightness, applied to `/sys/class/backlight` |
 
@@ -113,6 +131,14 @@ wait. During the wait, the receiver sends a `keyframe` message right away and ag
 until a keyframe (a buffer without `DELTA_UNIT`) leaves the depayloader. It logs how long each
 recovery took. The driver also sends an IDR every `keyframe_interval_s` (default 5 s) and whenever
 SimHub starts rendering.
+
+**Riding out dropouts.** SIPSorcery checks the ICE pair every 3 s, reports `disconnected` after 8 s
+without an answer and recovers to `connected` by itself when answers return. The driver keeps the
+session (and the Pi's decoder) through `disconnected` and asks for a keyframe when it recovers. It
+only rebuilds the session on `failed`, after `link_timeout_s` (default 30 s; it sets
+`RtpIceChannel.FAILED_TIMEOUT_PERIOD`). Video keeps flowing during the gap: often only the Pi → PC
+direction is broken. Reconnecting doesn't re-read `/info`, and the HTTP client falls back to the
+last address `piscreen.local` resolved to when the name lookup fails.
 
 **Signaling timeouts.** `GET /info` has 5 s and `POST /offer` has 20 s. To answer an offer, the Pi
 builds a whole WebRTC session and finishes ICE gathering first, which took a Pi Zero W 3.8 s. The

@@ -8,7 +8,7 @@ and sends the touchscreen back over the "control" data channel.
 Signaling is WHIP-style HTTP:
   GET  /info   -> {"name","width","height","touch","version"}  (display size = render size SimHub uses)
   POST /offer  -> body: SDP offer (application/sdp); reply 201 with the SDP answer
-  GET  /stats  -> session and frame counters (debugging)
+  GET  /stats  -> session, frame and packet-loss counters (debugging)
 
 Python only handles signaling and touch; all media work happens in GStreamer's C threads,
 which keeps a single-core Pi Zero W usable.
@@ -35,10 +35,14 @@ gi.require_version("GstWebRTC", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import GLib, Gst, GstSdp, GstVideo, GstWebRTC  # noqa: E402
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 # While the picture waits for a keyframe, ask the driver again this often. A requested keyframe
 # normally arrives well within this time.
 KEYFRAME_RETRY_S = 0.5
+# Lost-packet reports are collected for this long and sent to the driver as one message.
+NACK_BATCH_MS = 5
+# How often the receiver logs packet-loss counters while video flows.
+LOSS_LOG_S = 30
 log = logging.getLogger("piscreen")
 
 
@@ -253,8 +257,18 @@ class Session:
         self.opts = opts
         self.on_message = on_message
         self.on_closed = on_closed
-        self.channel = None
+        self.channel = None          # "control": ordered, reliable (touch, state)
+        self.feedback = None         # "feedback": unordered (loss reports, keyframe requests)
         self.depay = None
+        self.jitterbuffer = None
+        # Lost packets the jitter buffer asked for, waiting to be sent to the driver in one message.
+        self._nack_lock = threading.Lock()
+        self._nack_pending = []
+        self._nack_timer = None
+        self.nacks_sent = 0
+        self._reported = set()       # distinct packets reported lost since the last loss log line
+        self._loss_last = None
+        self._loss_timer = None
         self.frames = 0
         self.started = time.monotonic()
         self.closed = False
@@ -272,6 +286,8 @@ class Session:
         self.webrtc = make("webrtcbin", bundle_policy=GstWebRTC.WebRTCBundlePolicy.MAX_BUNDLE,
                            latency=opts.latency)
         self.pipe.add(self.webrtc)
+        if opts.retransmit == "on":
+            self._enable_retransmission()
         self.webrtc.connect("pad-added", self._on_pad_added)
         self.webrtc.connect("on-data-channel", self._on_data_channel)
         self.webrtc.connect("notify::connection-state", self._on_connection_state)
@@ -280,6 +296,104 @@ class Session:
         bus.connect("message::error", self._on_error)
         bus.connect("message::warning", lambda b, m: log.warning("GStreamer: %s", m.parse_warning()[0].message))
         self.pipe.set_state(Gst.State.PLAYING)
+
+    # -- lost-packet recovery --
+    def _enable_retransmission(self):
+        """Let the jitter buffer ask for lost packets again, and pass its requests to the driver.
+
+        The driver (0.1.3+) keeps its last ~2000 packets and resends the ones listed in a "nack"
+        message. The requests go over the data channel rather than RTCP: SIPSorcery only reads the
+        first entry of an RTCP NACK, and webrtcbin doesn't reliably send them without RTX."""
+        self.webrtc.connect("on-new-transceiver", self._on_new_transceiver)
+        rtpbin = self.webrtc.get_by_name("rtpbin")
+        if rtpbin is None:
+            log.warning("webrtcbin has no 'rtpbin' child: lost packets won't be asked for again")
+            return
+        rtpbin.connect("new-jitterbuffer", self._on_new_jitterbuffer)
+
+    @staticmethod
+    def _on_new_transceiver(webrtc, transceiver):
+        if transceiver.find_property("do-nack") is not None:
+            transceiver.set_property("do-nack", True)
+
+    def _on_new_jitterbuffer(self, rtpbin, jitterbuffer, session, ssrc):
+        # Runs after webrtcbin's own handler, so this setting wins.
+        jitterbuffer.set_property("do-retransmission", True)
+        # By default the jitter buffer also asks for the *next* packet when it's later than the frame
+        # rate suggests. SimHub only renders when the dashboard changes, so the next packet is often
+        # not late, just not sent yet: those requests are wasted traffic on a weak link.
+        if jitterbuffer.find_property("rtx-next-seqnum") is not None:
+            jitterbuffer.set_property("rtx-next-seqnum", False)
+        self.jitterbuffer = jitterbuffer
+        jitterbuffer.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._on_retransmission_request)
+        log.info("Jitter buffer for SSRC %08x: %d ms, asking for lost packets again", ssrc,
+                 jitterbuffer.get_property("latency"))
+        if self._loss_timer is None:
+            self._loss_timer = GLib.timeout_add_seconds(LOSS_LOG_S, self._log_loss)
+
+    def _on_retransmission_request(self, pad, info):
+        ev = info.get_event()
+        if ev is None or ev.type != Gst.EventType.CUSTOM_UPSTREAM or not ev.has_name("GstRTPRetransmissionRequest"):
+            return Gst.PadProbeReturn.OK
+        seq = ev.get_structure().get_value("seqnum")
+        if seq is None:
+            return Gst.PadProbeReturn.OK
+        with self._nack_lock:
+            self._nack_pending.append(int(seq) & 0xFFFF)
+            if self._nack_timer is None:
+                self._nack_timer = GLib.timeout_add(NACK_BATCH_MS, self._flush_nacks)
+        return Gst.PadProbeReturn.OK
+
+    def _flush_nacks(self):
+        with self._nack_lock:
+            seqs, self._nack_pending = self._nack_pending, []
+            self._nack_timer = None
+        # Only a 0.1.3+ driver opens "feedback" and resends packets; older ones would log each report
+        # as an unknown message.
+        if seqs and not self.closed and self.feedback is not None:
+            self.nacks_sent += len(seqs)
+            with self._nack_lock:
+                self._reported.update(seqs)
+            self.send_feedback(json.dumps({"type": "nack", "seqs": sorted(set(seqs))}))
+        return False
+
+    def loss_stats(self):
+        """The jitter buffer's counters: packets received, lost for good, late, asked for again."""
+        jb = self.jitterbuffer
+        if jb is None:
+            return None
+        st = jb.get_property("stats")
+        out = {}
+        for key in ("num-pushed", "num-lost", "num-late", "num-duplicates", "rtx-count", "rtx-success-count"):
+            ok, val = st.get_uint64(key)
+            if ok:
+                out[key.replace("-", "_")] = val
+        ok, rtt = st.get_uint64("rtx-rtt")
+        if ok:
+            out["rtx_rtt_ms"] = round(rtt / 1e6, 1)
+        out["nack_requests_sent"] = self.nacks_sent
+        return out
+
+    def _log_loss(self):
+        if self.closed:
+            self._loss_timer = None
+            return False
+        now = self.loss_stats()
+        if now is None:
+            return True
+        last, self._loss_last = self._loss_last or {}, now
+        d = {k: now.get(k, 0) - last.get(k, 0) for k in now if k != "rtx_rtt_ms"}
+        with self._nack_lock:
+            reported, self._reported = len(self._reported), set()
+        lost = d.get("num_lost", 0)
+        if d.get("num_pushed", 0) or lost:
+            # Resent packets reuse their original numbers, so the jitter buffer counts one that arrives
+            # in time as an ordinary packet. What was reported and not lost for good was recovered.
+            log.info("Video %ds: %d packets, %d reported lost to the driver, ~%d recovered by resending, "
+                     "%d lost for good, %d arrived too late (raise latency if this is high)",
+                     LOSS_LOG_S, d.get("num_pushed", 0), reported, max(0, reported - lost), lost,
+                     d.get("num_late", 0))
+        return True
 
     # -- negotiation (called from an HTTP worker thread; webrtcbin promises are thread-safe) --
     def answer(self, offer_sdp, timeout=10.0):
@@ -376,7 +490,7 @@ class Session:
                 self._kf_last_sent = now
                 self._kf_requests += 1
         if send:
-            self.send(json.dumps({"type": "keyframe"}))
+            self.send_feedback(json.dumps({"type": "keyframe"}))
 
     def _retry_keyframe(self):
         """Main-loop timer: repeat the request while the picture still waits for a keyframe."""
@@ -395,7 +509,7 @@ class Session:
                 self._kf_next_log *= 2  # 2, 4, 8 ... s: bounded log volume while SimHub is idle
         if report:
             log.warning("Still no keyframe after %.1f s (%d requests sent)", waited, requests)
-        self.send(json.dumps({"type": "keyframe"}))
+        self.send_feedback(json.dumps({"type": "keyframe"}))
         return True
 
     def _on_depayloaded(self, pad, info):
@@ -551,6 +665,7 @@ class Session:
         doesn't match the panel's pixel ratio, it letterboxes the video. SimHub renders at the
         panel's exact pixel size, so return the pixel aspect ratio kmssink assumes for the panel.
         Tagging the video with it makes kmssink map the picture 1:1 onto the panel."""
+        t0 = time.monotonic()
         try:
             if kms.set_state(Gst.State.READY) == Gst.StateChangeReturn.FAILURE:  # opens the device
                 log.warning("kmssink can't open the display (wrong kms_driver / kms_connector, or "
@@ -563,19 +678,37 @@ class Session:
             log.info("Can't read the panel's physical size (%s); assuming square pixels", e)
             return 1, 1
         par = kms_device_par(w, h, mm_w, mm_h)
-        log.info("KMS connector %d: %dx%d, %dx%d mm, pixel aspect %d/%d%s", conn, w, h, mm_w, mm_h,
-                 par[0], par[1], "" if par == (1, 1) else ": compensating so the picture fills the panel")
+        log.info("KMS connector %d: %dx%d, %dx%d mm, pixel aspect %d/%d%s (display opened in %d ms%s)", conn, w, h,
+                 mm_w, mm_h, par[0], par[1], "" if par == (1, 1) else ": compensating so the picture fills the panel",
+                 (time.monotonic() - t0) * 1000, "" if kms.get_property("driver-name") else
+                 "; setting kms_driver in piscreen.conf may make this faster")
         return par
 
     # -- data channel --
     def _on_data_channel(self, webrtc, channel):
-        log.info("Data channel '%s'", channel.get_property("label"))
-        self.channel = channel
+        label = channel.get_property("label")
+        log.info("Data channel '%s'", label)
+        if label == "feedback":
+            self.feedback = channel
+        else:
+            self.channel = channel
         channel.connect("on-message-string", lambda ch, msg: self.on_message(msg))
-        channel.connect("on-open", lambda ch: log.info("Data channel open"))
+        channel.connect("on-open", lambda ch: log.info("Data channel '%s' open", label))
 
     def send(self, text):
-        ch = self.channel
+        """Control channel: touch and anything that must arrive, in order."""
+        self._send_on(self.channel, text)
+
+    def send_feedback(self, text):
+        """Loss reports and keyframe requests: the unordered channel if the driver opened one, so a
+        lost message can't hold up newer ones."""
+        ch = self.feedback
+        if ch is None or ch.get_property("ready-state") != GstWebRTC.WebRTCDataChannelState.OPEN:
+            ch = self.channel
+        self._send_on(ch, text)
+
+    @staticmethod
+    def _send_on(ch, text):
         if ch is None or ch.get_property("ready-state") != GstWebRTC.WebRTCDataChannelState.OPEN:
             return
         try:
@@ -602,6 +735,13 @@ class Session:
         if self.closed:
             return
         self.closed = True
+        for t in (self._kf_timer, self._nack_timer, self._loss_timer):
+            if t is not None:
+                try:
+                    GLib.source_remove(t)
+                except Exception:  # already ran and removed itself
+                    pass
+        self._kf_timer = self._nack_timer = self._loss_timer = None
         self.pipe.get_bus().remove_signal_watch()
         self.pipe.set_state(Gst.State.NULL)
 
@@ -634,7 +774,8 @@ class Receiver:
         return {"session": s is not None and not s.closed,
                 "frames": s.frames if s else 0,
                 "uptime_s": round(time.monotonic() - s.started, 1) if s else 0,
-                "simhub": self.simhub, "brightness": self.brightness}
+                "simhub": self.simhub, "brightness": self.brightness,
+                "loss": s.loss_stats() if s else None}
 
     def no_picture_reason(self):
         """Why /snapshot got no decoded frame within its timeout."""
@@ -765,7 +906,10 @@ def parse_args():
     p.add_argument("--kms-driver", default="", help="kmssink driver-name, e.g. vc4 (default: kmssink picks)")
     p.add_argument("--kms-connector", type=int, default=-1, help="kmssink connector-id")
     p.add_argument("--fbdev", default="/dev/fb0")
-    p.add_argument("--latency", type=int, default=20, help="jitter buffer, ms")
+    p.add_argument("--latency", type=int, default=200,
+                   help="jitter buffer, ms: how long a late or resent packet can still be used")
+    p.add_argument("--retransmit", default="on", choices=("on", "off"),
+                   help="ask the driver to resend lost video packets (needs driver 0.1.3+)")
     p.add_argument("--touch-device", default="auto", help="auto | none | /dev/input/eventN")
     p.add_argument("--touch-swap-xy", action="store_true")
     p.add_argument("--touch-invert-x", action="store_true")

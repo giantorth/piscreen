@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.Http;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -30,20 +33,71 @@ namespace PiScreen.Net
         // first. A Pi Zero W took 3.8 s to answer in a user's log, so 5 s was too tight.
         private static readonly TimeSpan OfferTimeout = TimeSpan.FromSeconds(20);
 
+        private static readonly TimeSpan ResolveTimeout = TimeSpan.FromSeconds(3);
+
         private readonly HttpClient http;
+        private readonly string host;
+        private readonly int port;
+        private IPAddress lastGood;     // last address the host name resolved to
+        private bool usingFallback;
 
         public string BaseUrl { get; }
 
         public PiClient(string host, int port)
         {
+            this.host = host.Trim('[', ']');
+            this.port = port;
             BaseUrl = "http://" + (host.Contains(":") && !host.StartsWith("[") ? "[" + host + "]" : host) + ":" + port;
             http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // per-request timeouts below
         }
 
+        /// <summary>
+        /// The Pi's URL by address. A name like piscreen.local is looked up each time, but if the lookup
+        /// fails or hangs (mDNS on a weak link can stay broken for minutes), the last address that
+        /// worked is used instead.
+        /// </summary>
+        private async Task<string> ResolveAsync(CancellationToken ct)
+        {
+            if (IPAddress.TryParse(host, out var literal)) return Url(literal);
+            try
+            {
+                var lookup = Dns.GetHostAddressesAsync(host);
+                _ = lookup.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); // observe late failures
+                var done = await Task.WhenAny(lookup, Task.Delay(ResolveTimeout, ct)).ConfigureAwait(false);
+                if (done == lookup && lookup.Status == TaskStatus.RanToCompletion)
+                {
+                    var a = lookup.Result.FirstOrDefault(x => x.AddressFamily == AddressFamily.InterNetwork) ??
+                            lookup.Result.FirstOrDefault(x => x.AddressFamily == AddressFamily.InterNetworkV6 && !x.IsIPv6LinkLocal);
+                    if (a != null)
+                    {
+                        if (usingFallback || lastGood == null || !a.Equals(lastGood))
+                            Log.Info($"{host} is {a}");
+                        lastGood = a;
+                        usingFallback = false;
+                        return Url(a);
+                    }
+                }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { }
+            ct.ThrowIfCancellationRequested();
+
+            if (lastGood != null)
+            {
+                if (!usingFallback) Log.Warn($"Can't look up {host} right now; using its last address {lastGood}");
+                usingFallback = true;
+                return Url(lastGood);
+            }
+            throw new IOException($"The remote name could not be resolved: '{host}'");
+        }
+
+        private string Url(IPAddress a) =>
+            "http://" + (a.AddressFamily == AddressFamily.InterNetworkV6 ? "[" + a + "]" : a.ToString()) + ":" + port;
+
         public Task<PiInfo> GetInfoAsync(CancellationToken ct) =>
             WithTimeout("GET /info", InfoTimeout, ct, async t =>
             {
-                using (var resp = await http.GetAsync(BaseUrl + "/info", t).ConfigureAwait(false))
+                string url = await ResolveAsync(t).ConfigureAwait(false);
+                using (var resp = await http.GetAsync(url + "/info", t).ConfigureAwait(false))
                 {
                     resp.EnsureSuccessStatusCode();
                     var bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
@@ -56,7 +110,8 @@ namespace PiScreen.Net
             {
                 var content = new StringContent(offerSdp, Encoding.UTF8);
                 content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/sdp");
-                using (var resp = await http.PostAsync(BaseUrl + "/offer", content, t).ConfigureAwait(false))
+                string url = await ResolveAsync(t).ConfigureAwait(false);
+                using (var resp = await http.PostAsync(url + "/offer", content, t).ConfigureAwait(false))
                 {
                     string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)

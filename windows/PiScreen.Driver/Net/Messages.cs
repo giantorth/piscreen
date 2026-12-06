@@ -26,6 +26,17 @@ namespace PiScreen.Net
         [DataMember(Name = "y")] public double Y { get; set; }
     }
 
+    /// <summary>
+    /// Pi → driver, on the "feedback" channel. RTP sequence numbers the Pi's jitter buffer is missing;
+    /// the driver sends those packets again.
+    /// </summary>
+    [DataContract]
+    public sealed class NackMessage
+    {
+        [DataMember(Name = "type")] public string Type { get; set; } = "nack";
+        [DataMember(Name = "seqs")] public int[] Seqs { get; set; }
+    }
+
     /// <summary>Driver → Pi. SimHub's brightness setting (0..100) for the panel backlight.</summary>
     [DataContract]
     public sealed class BrightnessMessage

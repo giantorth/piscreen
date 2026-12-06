@@ -76,6 +76,7 @@ namespace PiScreen
         public void Start()
         {
             Log.Info($"Driver for family {family}, {settings}");
+            WebRtcLink.ConfigureTimeouts(settings.LinkTimeoutSeconds);
             index = new DeviceIndex(indexName);
             OpenChannel(settings.LastWidth, settings.LastHeight);
             client = new PiClient(settings.Host, settings.Port);
@@ -118,6 +119,7 @@ namespace PiScreen
                 settingsChanged = false;
                 Log.Info("Settings changed: " + s);
                 s.Save();
+                WebRtcLink.ConfigureTimeouts(s.LinkTimeoutSeconds);
                 client.Dispose();
                 client = new PiClient(s.Host, s.Port);
                 DropLink("settings changed");
@@ -196,6 +198,8 @@ namespace PiScreen
                 lastStatsTicks = clock.ElapsedTicks;
                 if (framesSent > 0)
                     Log.Info($"Stats: {framesSent} frames, {bytesSent / 1024} KiB in 30 s, torn reads {channel.TornFrames}");
+                string rtp = link?.TakeStats();
+                if (rtp != null) Log.Info(rtp + " in 30 s");
                 framesSent = bytesSent = 0;
             }
         }
@@ -222,7 +226,7 @@ namespace PiScreen
 
             // RTP clock advances by the real gap since the last frame (frames are irregular: SimHub only renders changes).
             uint duration = lastSentTicks == 0 ? 3000u : (uint)Math.Max(1, Math.Min(90000, sinceSent * 90000));
-            link.SendFrame(au.Value, duration);
+            link.SendFrame(au.Value, duration, isKey);
             lastSentTicks = ticks;
             if (isKey) lastKeyTicks = ticks;
             framesSent++;
@@ -269,13 +273,22 @@ namespace PiScreen
             {
                 linkClosed = false;
                 DropLink("closed");
-                piInfo = null; // re-read the Pi's display before reconnecting
+                // Reconnect straight away with what's known about the Pi. Re-reading /info first only
+                // adds a round trip (and a name lookup) at the moment the network is at its worst.
+                nextConnectAttempt = now + TimeSpan.FromSeconds(1);
+            }
+
+            // SIPSorcery should turn a long interruption into "failed"; this is the backstop if it doesn't.
+            var s = settings;
+            if (link != null && connectTask == null && link.DisconnectedFor.TotalSeconds > s.LinkTimeoutSeconds + 10)
+            {
+                DropLink($"no answer from the Pi for {link.DisconnectedFor.TotalSeconds:F0} s");
                 nextConnectAttempt = now + TimeSpan.FromSeconds(1);
             }
 
             if (link == null && piInfo != null && now >= nextConnectAttempt)
             {
-                var l = new WebRtcLink();
+                var l = new WebRtcLink(s.Retransmit, s.DuplicateKeyFrames, s.Pace);
                 l.MessageReceived += m => inbox.Enqueue(m);
                 l.KeyFrameRequested += () => keyFrameRequested = true;
                 l.Closed += why => { if (ReferenceEquals(link, l)) linkClosed = true; };
@@ -299,8 +312,8 @@ namespace PiScreen
                 {
                     Log.Warn("WebRTC connect failed: " + Why(t));
                     DropLink("connect failed");
-                    piInfo = null;
                     connectFailures++;
+                    if (connectFailures >= 3) piInfo = null; // maybe the Pi changed: ask it again
                     nextConnectAttempt = now + TimeSpan.FromSeconds(Math.Min(10, 1 << Math.Min(connectFailures, 4)));
                 }
             }
