@@ -77,7 +77,8 @@ namespace PiScreen
         {
             Log.Info($"Driver for family {family}, {settings}");
             index = new DeviceIndex(indexName);
-            OpenChannel(settings.LastWidth, settings.LastHeight);
+            FitRenderSize(settings.LastWidth, settings.LastHeight, "The saved size", out int w, out int h);
+            OpenChannel(w, h);
             client = new PiClient(settings.Host, settings.Port);
             running = true;
             thread = new Thread(Loop) { IsBackground = true, Name = "PiScreen loop", Priority = ThreadPriority.AboveNormal };
@@ -242,7 +243,7 @@ namespace PiScreen
                 piInfo = t.Result;
                 infoFailures = 0;
                 Log.Info($"Pi {client.BaseUrl}: {piInfo.Name} {piInfo.Width}x{piInfo.Height} touch={piInfo.Touch} v{piInfo.Version}");
-                int w = Even(Clamp(piInfo.Width, 64, 1920)), h = Even(Clamp(piInfo.Height, 64, 1080));
+                FitRenderSize(piInfo.Width, piInfo.Height, "The Pi's display size", out int w, out int h);
                 if (w != channel.Width || h != channel.Height)
                 {
                     Log.Info($"Render size {channel.Width}x{channel.Height} → {w}x{h} to match the Pi display");
@@ -409,8 +410,14 @@ namespace PiScreen
             return ex?.Message ?? "unknown error";
         }
 
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-        private static int Even(int v) => v & ~1;
+        /// <summary>Fit a requested size to what SimHub can render, saying so in the log when it changes.</summary>
+        private static void FitRenderSize(int width, int height, string what, out int fitWidth, out int fitHeight)
+        {
+            RenderSize.Fit(width, height, out fitWidth, out fitHeight);
+            if (fitWidth != width || fitHeight != height)
+                Log.Warn($"{what} {width}x{height} can't be rendered as is (even sides, {RenderSize.MinDimension}-{RenderSize.MaxDimension} px each, " +
+                         $"at most {RenderSize.MaxPixels} px in total); using {fitWidth}x{fitHeight}");
+        }
 
         public void Dispose()
         {

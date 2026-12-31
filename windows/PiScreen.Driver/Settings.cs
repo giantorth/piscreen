@@ -63,8 +63,9 @@ namespace PiScreen
                             if (tm == "simhub" || tm == "buttons" || tm == "leftright") s.TouchMode = tm;
                             break;
                         case "touch_traces": s.TouchTraces = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
-                        case "last_width": s.LastWidth = Int(val, s.LastWidth, 64, 1920); break;
-                        case "last_height": s.LastHeight = Int(val, s.LastHeight, 64, 1080); break;
+                        // Per-side range only; DriverHost fits the pair to SimHub's pixel budget.
+                        case "last_width": s.LastWidth = Int(val, s.LastWidth, Mmf.RenderSize.MinDimension, Mmf.RenderSize.MaxDimension); break;
+                        case "last_height": s.LastHeight = Int(val, s.LastHeight, Mmf.RenderSize.MinDimension, Mmf.RenderSize.MaxDimension); break;
                     }
                 }
             }

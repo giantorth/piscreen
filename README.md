@@ -187,6 +187,7 @@ GPL-3.0, see [LICENSE](LICENSE).
 | Picture smears or stutters on Wi-Fi | Lower the bitrate in the driver settings and raise `latency` in `/etc/piscreen.conf`. |
 | Taps switch screens instead of pressing buttons | SimHub is in simplified touch mode. Set the driver's touch mode to *Press dashboard buttons*. |
 | Touch lands in the wrong place | Add `touch_traces=1` to the driver's `settings.ini`: SimHub then draws a marker where it sees each touch. If the markers are off, set `touch_swap_xy`, `touch_invert_x`/`_y` or `touch_calibration` in `/etc/piscreen.conf`. |
+| Panel is natively portrait (e.g. a 1920×480 bar that the Pi reports as 480×1920) and the dashboard looks squashed or the wrong size | SimHub renders at the size the Pi reports in `/info`, so the dashboard has to be oriented to match that size. Use the dashboard's orientation setting in SimHub. Any size works as long as it has at most 2,073,600 pixels in total (1920×1080); a bigger panel is scaled down to fit, with the same aspect ratio. `driver.log` says when the size was changed (`can't be rendered as is`) and when SimHub sends frames at a different size than requested (`Dropping a SimHub frame`). |
 | Want to see what the Pi is showing | `curl -o frame.png http://piscreen.local:8090/snapshot` saves the next decoded frame. |
 
 ## 6. Repository layout
