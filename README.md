@@ -124,7 +124,15 @@ and add `consoleblank=0 vt.global_cursor_default=0` to `/boot/firmware/cmdline.t
 
 3. **Point it at the Pi.** The default is `piscreen.local:8090`. To change it, click the screen's
    **configure** button in SimHub. That opens the PiScreen settings: Pi host or IP, port, bitrate,
-   max FPS, keyframe interval and **touch mode**, plus a *Test connection* button.
+   max FPS, keyframe interval, **touch mode** and **Rotate picture**, plus a *Test connection* button.
+
+   **Rotate picture:** for a panel whose native mode is portrait but which sits landscape (or the
+   reverse), such as a 1920×480 bar that the Pi reports as 480×1920. Set this to 90° or 270° and the
+   driver turns each frame before it's sent. SimHub then renders the upright 1920×480 dashboard, so
+   its orientation setting (and anything that follows it, like split screen) is the one you'd expect.
+   If the picture is upside down, use the other of 90° and 270°. The rotation happens on the PC, so
+   the Pi does no extra work. Touch is mapped back through the same rotation; touch calibration on the
+   Pi (`touch_swap_xy`, `touch_invert_x/_y`) stays relative to the picture the Pi shows.
 
    **Touch mode:** SimHub has two ways of handling touch. *Simplified* treats each half of the
    screen as previous/next screen. *Advanced* presses the dashboard button under your finger. By
@@ -187,6 +195,7 @@ GPL-3.0, see [LICENSE](LICENSE).
 | Picture smears or stutters on Wi-Fi | Lower the bitrate in the driver settings and raise `latency` in `/etc/piscreen.conf`. |
 | Taps switch screens instead of pressing buttons | SimHub is in simplified touch mode. Set the driver's touch mode to *Press dashboard buttons*. |
 | Touch lands in the wrong place | Add `touch_traces=1` to the driver's `settings.ini`: SimHub then draws a marker where it sees each touch. If the markers are off, set `touch_swap_xy`, `touch_invert_x`/`_y` or `touch_calibration` in `/etc/piscreen.conf`. |
+| Panel is natively portrait (e.g. a 1920×480 bar that the Pi reports as 480×1920) and the dashboard looks squashed or the wrong size | SimHub renders at the size the Pi reports in `/info` (turned by *Rotate picture* if you use it). Either set *Rotate picture* to 90° or 270° in the driver settings so SimHub renders upright, or orient the dashboard in SimHub to match the Pi's size. Any size works as long as it has at most 2,073,600 pixels in total (1920×1080); a bigger panel is scaled down to fit, with the same aspect ratio. `driver.log` says when the size was changed (`can't be rendered as is`) and when SimHub sends frames at a different size than requested (`Dropping a SimHub frame`). |
 | Want to see what the Pi is showing | `curl -o frame.png http://piscreen.local:8090/snapshot` saves the next decoded frame. |
 
 ## 6. Repository layout
@@ -197,6 +206,7 @@ GPL-3.0, see [LICENSE](LICENSE).
 | `windows/package/install.ps1` | Windows installer script shipped in the zip |
 | `windows/tools/FakeSimHub/` | Test harness that plays SimHub's side of the MMF protocol |
 | `windows/tests/EncoderTest/` | Native smoke test for the OpenH264 binding (Linux or Windows) |
+| `windows/tests/RotationTest/` | Checks frame rotation (pixels and touch) against a pixel-by-pixel reference; `dotnet run` in that folder |
 | `pi/` | Receiver, systemd unit, config, installer, hardware probe |
 | `scripts/` | fetch-openh264, install-driver (Wine), package-driver, wine-run |
 | `docs/architecture.md` | Design, protocols, SimHub MMF findings, limitations |

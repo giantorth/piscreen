@@ -20,6 +20,7 @@ namespace PiScreen.Mmf
         private int lastWriteCount = -1;
         private DateTime lastWrite;
         private int lastConfigRequests;
+        private long lastRejected;
 
         public int Width { get; }
         public int Height { get; }
@@ -119,9 +120,18 @@ namespace PiScreen.Mmf
             int srcStride = h->DisplayBytesPerRow > 0 ? h->DisplayBytesPerRow : srcW * 4;
             if (srcW != Width || srcH != Height || srcStride < Width * 4 || (long)srcStride * Height > RenderBuffer.MaxBytes)
             {
-                // SimHub renders at the size we requested; anything else is a transient during (re)connect.
+                // SimHub renders at the size we requested; anything else is normally a transient during (re)connect.
+                // Say so once per distinct size: if it persists, SimHub isn't honouring the request.
+                long rejected = ((long)srcW << 40) ^ ((long)srcH << 20) ^ (uint)srcStride;
+                if (rejected != lastRejected)
+                {
+                    lastRejected = rejected;
+                    Log.Warn($"Dropping a SimHub frame of {srcW}x{srcH} (stride {srcStride}); expecting {Width}x{Height}. " +
+                             "Normal for a moment while SimHub (re)connects; if it keeps happening SimHub isn't rendering at the requested size.");
+                }
                 return false;
             }
+            lastRejected = 0;
 
             int rowBytes = Width * 4;
             fixed (byte* dst = bgra)

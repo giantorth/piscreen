@@ -16,6 +16,8 @@ namespace PiScreen
         private readonly NumericUpDown keyInterval = Num(0, 600);
         private readonly ComboBox touchMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
         private static readonly string[] TouchModeKeys = { "simhub", "buttons", "leftright" };
+        private readonly ComboBox rotate = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+        private static readonly int[] RotateDegrees = { 0, 90, 180, 270 };
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(360, 0) };
 
         public Settings Result { get; private set; }
@@ -38,6 +40,9 @@ namespace PiScreen
             touchMode.Items.AddRange(new object[] { "SimHub's touch setting", "Press dashboard buttons", "Left/right half switches screens" });
             touchMode.SelectedIndex = Math.Max(0, Array.IndexOf(TouchModeKeys, current.TouchMode));
 
+            rotate.Items.AddRange(new object[] { "None", "90° clockwise", "180°", "270° clockwise (90° anticlockwise)" });
+            rotate.SelectedIndex = Math.Max(0, Array.IndexOf(RotateDegrees, current.Rotate));
+
             var grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
             AddRow(grid, "Pi host name or IP", host);
             AddRow(grid, "Pi port", port);
@@ -45,6 +50,7 @@ namespace PiScreen
             AddRow(grid, "Max frame rate", fps);
             AddRow(grid, "Keyframe every (s, 0 = off)", keyInterval);
             AddRow(grid, "Touch", touchMode);
+            AddRow(grid, "Rotate picture", rotate);
 
             var test = new Button { Text = "Test connection", AutoSize = true };
             test.Click += async (s, e) =>
@@ -90,6 +96,7 @@ namespace PiScreen
                 r.MaxFps = (int)fps.Value;
                 r.KeyFrameIntervalSeconds = (int)keyInterval.Value;
                 r.TouchMode = TouchModeKeys[Math.Max(0, touchMode.SelectedIndex)];
+                r.Rotate = RotateDegrees[Math.Max(0, rotate.SelectedIndex)];
                 Result = r;
             };
         }

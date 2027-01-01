@@ -52,6 +52,7 @@ namespace PiScreen
         private readonly TouchContact[] touch = new TouchContact[4];
         private DateTime lastKeyRequestLog;
         private int lastTouchCount;
+        private int appliedRotation; // what the render size, encoder and touch mapping are currently set up for
         private string channelTouchMode;
         private bool channelTouchTraces;
 
@@ -77,7 +78,9 @@ namespace PiScreen
         {
             Log.Info($"Driver for family {family}, {settings}");
             index = new DeviceIndex(indexName);
-            OpenChannel(settings.LastWidth, settings.LastHeight);
+            appliedRotation = settings.Rotate;
+            FitRenderSize(settings.LastWidth, settings.LastHeight, "The saved size", out int w, out int h);
+            OpenChannel(w, h);
             client = new PiClient(settings.Host, settings.Port);
             running = true;
             thread = new Thread(Loop) { IsBackground = true, Name = "PiScreen loop", Priority = ThreadPriority.AboveNormal };
@@ -123,6 +126,13 @@ namespace PiScreen
                 DropLink("settings changed");
                 encoder?.Dispose();
                 encoder = null;
+                if (s.Rotate != appliedRotation)
+                {
+                    // The render size is the Pi's size turned by this: read /info again and reopen the channel if it changed.
+                    Log.Info($"Rotation {appliedRotation}° → {s.Rotate}°");
+                    appliedRotation = s.Rotate;
+                    piInfo = null;
+                }
                 if (s.TouchMode != channelTouchMode || s.TouchTraces != channelTouchTraces)
                     OpenChannel(channel.Width, channel.Height); // SimHub only reads touch options on connect
             }
@@ -202,11 +212,14 @@ namespace PiScreen
 
         private void EncodeAndSend(long ticks, double sinceSent, bool key, Settings s)
         {
-            if (encoder == null || encoder.Width != channel.Width || encoder.Height != channel.Height)
+            // The encoder takes SimHub's frame and turns it, so it's sized for the rotated picture.
+            FrameRotation.RotatedSize(channel.Width, channel.Height, s.Rotate, out int encW, out int encH);
+            if (encoder == null || encoder.Width != encW || encoder.Height != encH || encoder.SourceRotation != s.Rotate)
             {
                 encoder?.Dispose();
-                encoder = new OpenH264Encoder(openH264Path, channel.Width, channel.Height, s.BitrateKbps * 1000, s.MaxFps);
-                Log.Info($"OpenH264 {encoder.Version} encoder {channel.Width}x{channel.Height} @ {s.BitrateKbps} kbps");
+                encoder = new OpenH264Encoder(openH264Path, encW, encH, s.BitrateKbps * 1000, s.MaxFps, s.Rotate);
+                Log.Info($"OpenH264 {encoder.Version} encoder {encW}x{encH} @ {s.BitrateKbps} kbps" +
+                         (s.Rotate != 0 ? $", SimHub's {channel.Width}x{channel.Height} frame rotated {s.Rotate}°" : ""));
                 key = true; // first frame of a new encoder is an IDR anyway
             }
             if (key)
@@ -242,10 +255,12 @@ namespace PiScreen
                 piInfo = t.Result;
                 infoFailures = 0;
                 Log.Info($"Pi {client.BaseUrl}: {piInfo.Name} {piInfo.Width}x{piInfo.Height} touch={piInfo.Touch} v{piInfo.Version}");
-                int w = Even(Clamp(piInfo.Width, 64, 1920)), h = Even(Clamp(piInfo.Height, 64, 1080));
+                // SimHub renders upright; the driver turns the picture (EncodeAndSend), so a 90/270 rotation swaps the axes.
+                FrameRotation.RotatedSize(piInfo.Width, piInfo.Height, s.Rotate, out int wantW, out int wantH);
+                FitRenderSize(wantW, wantH, "The render size", out int w, out int h);
                 if (w != channel.Width || h != channel.Height)
                 {
-                    Log.Info($"Render size {channel.Width}x{channel.Height} → {w}x{h} to match the Pi display");
+                    Log.Info($"Render size {channel.Width}x{channel.Height} → {w}x{h} to match the Pi display{(s.Rotate != 0 ? $" rotated {s.Rotate}°" : "")}");
                     var ns = s.Clone();
                     ns.LastWidth = w;
                     ns.LastHeight = h;
@@ -318,9 +333,11 @@ namespace PiScreen
                         int n = Math.Min(4, m.Points?.Length ?? 0);
                         for (int i = 0; i < n; i++)
                         {
-                            // Pixel under the normalized point; SetTouch clamps 1.0 to the last column/row.
-                            touch[i].X = (int)Math.Floor(m.Points[i].X * channel.Width);
-                            touch[i].Y = (int)Math.Floor(m.Points[i].Y * channel.Height);
+                            // The Pi's point is on the rotated picture; turn it back onto SimHub's frame. The pixel
+                            // under it (SetTouch clamps 1.0 to the last column/row).
+                            FrameRotation.TouchToSource(settings.Rotate, m.Points[i].X, m.Points[i].Y, out double sx, out double sy);
+                            touch[i].X = (int)Math.Floor(sx * channel.Width);
+                            touch[i].Y = (int)Math.Floor(sy * channel.Height);
                         }
                         channel.SetTouch(touch, n);
                         if (n != lastTouchCount)
@@ -409,8 +426,14 @@ namespace PiScreen
             return ex?.Message ?? "unknown error";
         }
 
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-        private static int Even(int v) => v & ~1;
+        /// <summary>Fit a requested size to what SimHub can render, saying so in the log when it changes.</summary>
+        private static void FitRenderSize(int width, int height, string what, out int fitWidth, out int fitHeight)
+        {
+            RenderSize.Fit(width, height, out fitWidth, out fitHeight);
+            if (fitWidth != width || fitHeight != height)
+                Log.Warn($"{what} {width}x{height} can't be rendered as is (even sides, {RenderSize.MinDimension}-{RenderSize.MaxDimension} px each, " +
+                         $"at most {RenderSize.MaxPixels} px in total); using {fitWidth}x{fitHeight}");
+        }
 
         public void Dispose()
         {

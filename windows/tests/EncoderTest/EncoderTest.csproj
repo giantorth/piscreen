@@ -11,5 +11,6 @@
   <ItemGroup>
     <Compile Include="../../PiScreen.Driver/Video/OpenH264Encoder.cs" Link="Video/OpenH264Encoder.cs" />
     <Compile Include="../../PiScreen.Driver/Video/ColorConvert.cs" Link="Video/ColorConvert.cs" />
+    <Compile Include="../../PiScreen.Driver/Video/FrameRotation.cs" Link="Video/FrameRotation.cs" />
   </ItemGroup>
 </Project>

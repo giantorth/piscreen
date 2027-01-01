@@ -26,7 +26,11 @@ namespace PiScreen
         public Mmf.TouchMode MmfTouchMode =>
             TouchMode == "buttons" ? Mmf.TouchMode.ForceAdvanced :
             TouchMode == "leftright" ? Mmf.TouchMode.ForceLeftRight : Mmf.TouchMode.Unchanged;
-        /// <summary>Last display size reported by the Pi; used until the Pi answers after a restart.</summary>
+        /// <summary>Degrees clockwise (0, 90, 180, 270) the picture is turned before it's sent. For a panel whose
+        /// native mode is portrait but is mounted landscape (or the reverse): SimHub renders upright, the driver
+        /// rotates.</summary>
+        public int Rotate { get; set; } = 0;
+        /// <summary>Last render size (the Pi's size, turned by <see cref="Rotate"/>); used until the Pi answers after a restart.</summary>
         public int LastWidth { get; set; } = 800;
         public int LastHeight { get; set; } = 480;
 
@@ -62,9 +66,13 @@ namespace PiScreen
                             string tm = val.ToLowerInvariant();
                             if (tm == "simhub" || tm == "buttons" || tm == "leftright") s.TouchMode = tm;
                             break;
+                        case "rotate":
+                            if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out int rot) && Video.FrameRotation.IsValid(rot)) s.Rotate = rot;
+                            break;
                         case "touch_traces": s.TouchTraces = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
-                        case "last_width": s.LastWidth = Int(val, s.LastWidth, 64, 1920); break;
-                        case "last_height": s.LastHeight = Int(val, s.LastHeight, 64, 1080); break;
+                        // Per-side range only; DriverHost fits the pair to SimHub's pixel budget.
+                        case "last_width": s.LastWidth = Int(val, s.LastWidth, Mmf.RenderSize.MinDimension, Mmf.RenderSize.MaxDimension); break;
+                        case "last_height": s.LastHeight = Int(val, s.LastHeight, Mmf.RenderSize.MinDimension, Mmf.RenderSize.MaxDimension); break;
                     }
                 }
             }
@@ -90,6 +98,8 @@ namespace PiScreen
                 sb.AppendLine("keyframe_interval_s=" + KeyFrameIntervalSeconds.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("# simhub = SimHub's own touch setting, buttons = press dashboard buttons, leftright = halves switch screens");
                 sb.AppendLine("touch_mode=" + TouchMode);
+                sb.AppendLine("# degrees clockwise to turn the picture before sending it: 0, 90, 180 or 270");
+                sb.AppendLine("rotate=" + Rotate.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("# 1 = SimHub draws a marker where it sees each touch (debugging)");
                 sb.AppendLine("touch_traces=" + (TouchTraces ? "1" : "0"));
                 sb.AppendLine("last_width=" + LastWidth.ToString(CultureInfo.InvariantCulture));
@@ -106,6 +116,6 @@ namespace PiScreen
             int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? Math.Max(min, Math.Min(max, v)) : fallback;
 
         public override string ToString() =>
-            $"host={Host}:{Port} bitrate={BitrateKbps}kbps maxfps={MaxFps} keyframe={KeyFrameIntervalSeconds}s touch={TouchMode}{(TouchTraces ? "+traces" : "")}";
+            $"host={Host}:{Port} bitrate={BitrateKbps}kbps maxfps={MaxFps} keyframe={KeyFrameIntervalSeconds}s touch={TouchMode}{(TouchTraces ? "+traces" : "")} rotate={Rotate}";
     }
 }

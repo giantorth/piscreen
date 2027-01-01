@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Checks the frame rotation (pixels and touch) against an independent, pixel-by-pixel reference.
+       Uses the same source files as the driver. Run it with "dotnet run" in this folder. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../PiScreen.Driver/Video/ColorConvert.cs" Link="Video/ColorConvert.cs" />
+    <Compile Include="../../PiScreen.Driver/Video/FrameRotation.cs" Link="Video/FrameRotation.cs" />
+  </ItemGroup>
+</Project>

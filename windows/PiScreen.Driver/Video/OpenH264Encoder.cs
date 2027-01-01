@@ -90,12 +90,17 @@ namespace PiScreen.Video
         private byte[] output = new byte[256 * 1024];
         private bool disposed;
 
+        /// <summary>Encoded picture size. With a rotation this is the size after rotating.</summary>
         public int Width { get; }
         public int Height { get; }
+        /// <summary>How far <see cref="EncodeBgra"/> turns the picture clockwise first (see <see cref="FrameRotation"/>).</summary>
+        public int SourceRotation { get; }
         public string Version { get; }
 
-        public OpenH264Encoder(string libraryPath, int width, int height, int bitrateBps, float maxFps)
+        public OpenH264Encoder(string libraryPath, int width, int height, int bitrateBps, float maxFps, int sourceRotation = 0)
         {
+            if (!FrameRotation.IsValid(sourceRotation)) throw new ArgumentOutOfRangeException(nameof(sourceRotation));
+            SourceRotation = sourceRotation;
             if (IntPtr.Size != 8) throw new PlatformNotSupportedException("OpenH264 binding is x64-only");
             if ((width & 1) != 0 || (height & 1) != 0) throw new ArgumentException("I420 needs even dimensions");
             Width = width;
@@ -168,12 +173,15 @@ namespace PiScreen.Video
         public void ForceKeyFrame() => forceIntra(encoder, 1, -1);
 
         /// <summary>
-        /// Encodes one tightly packed BGRA frame. Returns the Annex-B access unit (valid until the next
+        /// Encodes one tightly packed BGRA frame, turned by <see cref="SourceRotation"/> (so the frame is
+        /// Height x Width when that's 90 or 270). Returns the Annex-B access unit (valid until the next
         /// call) or null when the encoder skipped the frame.
         /// </summary>
         public ArraySegment<byte>? EncodeBgra(byte[] bgra, long timestampMs, out bool keyFrame)
         {
-            ColorConvert.BgraToI420(bgra, Width, Height, Width * 4, yuv);
+            bool swap = FrameRotation.SwapsAxes(SourceRotation);
+            int srcW = swap ? Height : Width, srcH = swap ? Width : Height;
+            ColorConvert.BgraToI420(bgra, srcW, srcH, srcW * 4, yuv, SourceRotation);
             return EncodeI420(yuv, timestampMs, out keyFrame);
         }
 

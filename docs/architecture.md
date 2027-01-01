@@ -8,7 +8,8 @@ SimHub (WPF dash render)
   ▼
 DisplayDriver.exe  (net48 x64, launched by SimHub)
   ScreenChannel.Poll        copy last filled buffer, drop torn reads (UpdateCount changed)
-  ColorConvert.BgraToI420   BT.601 limited range, 2x2 chroma average (~0.4 ms @ 800x480)
+  ColorConvert.BgraToI420   BT.601 limited range, 2x2 chroma average (~0.4 ms @ 800x480);
+                            turns the frame 90/180/270° clockwise on the way through if `rotate` is set
   OpenH264Encoder           Constrained Baseline, SCREEN_CONTENT_REAL_TIME, RC bitrate mode,
                             no frame skipping, IDR on connect / request / every N s (~1 ms)
   WebRtcLink (SIPSorcery)   H.264 RTP (FU-A), DTLS-SRTP, "control" SCTP data channel
